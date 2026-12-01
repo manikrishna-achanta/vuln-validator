@@ -1,0 +1,5 @@
+alert http any any -> $HOME_NET any (msg:"ET EXPLOIT Apache log4j RCE Attempt"; flow:established,to_server; content:"${jndi:"; reference:cve,2021-44228; classtype:attempted-admin; sid:9000001; rev:1; metadata:attack_target Server, created_at 2021_12_10;)
+alert http any any -> $HOME_NET any (msg:"ET EXPLOIT Spring4Shell attempt"; content:"class.module"; classtype:attempted-admin; sid:9000002; rev:1; metadata:attack_target Server, cve CVE_2022_22965, created_at 2022_03_31;)
+alert http any any -> $HOME_NET any (msg:"ET WEB_SPECIFIC_APPS Widget Server exploit"; content:"/widget"; sid:9000003; rev:1; metadata:affected_product Widget_Server, attack_target Server;)
+alert http any any -> any any (msg:"ET INFO Office document"; content:"docx"; sid:9000004; rev:1; metadata:affected_product Microsoft_Office;)
+#alert http any any -> any any (msg:"disabled rule CVE-2099-0003"; sid:9000005; rev:1;)

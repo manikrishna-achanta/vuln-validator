@@ -15,7 +15,7 @@ Usage:
   python3 vuln_validator.py --cve CVE-2021-44228
   python3 vuln_validator.py --banner "Apache/2.4.49"
   python3 vuln_validator.py --cve CVE-2021-44228 --test-detection --report
-  python3 vuln_validator.py --kev-gap --max-kev 100 --rules-file /path/to/emerging-all.rules
+  python3 vuln_validator.py --kev-gap --max-kev 100 --rules-file /var/lib/suricata/rules/suricata.rules
 """
 
 import argparse
@@ -88,6 +88,11 @@ def main():
         print("[!] Provide at least --cve <CVE-ID>, --banner <string>, or --kev-gap")
         sys.exit(1)
 
+    # KEV gap analysis on its own: skip the per-CVE report entirely
+    if args.kev_gap and not args.cve and not args.banner:
+        _run_kev_gap(args)
+        return
+
     os.makedirs(args.output, exist_ok=True)
     timestamp  = datetime.now().strftime("%Y%m%d_%H%M%S")
     session_id = (args.cve or "banner").replace("-", "_") + f"_{timestamp}"
@@ -151,19 +156,23 @@ def main():
 
     # ── 8. KEV Detection Gap Analysis (research mode) ─────────────────────
     if args.kev_gap:
-        print("\n" + "="*65)
-        print("  CISA KEV DETECTION GAP ANALYSIS — RESEARCH MODE")
-        print("="*65)
-        print(f"  Analysing {args.max_kev or 'ALL'} KEV entries against Suricata rules.")
-        print("  This measures the fraction of actively-exploited CVEs with no")
-        print("  corresponding detection rule — the gap an ML-based IDS must fill.\n")
-        run_gap_analysis(
-            rules_file=args.rules_file,
-            offline=args.offline,
-            max_entries=args.max_kev,
-            max_nvd_lookups=args.max_nvd,
-            output_dir=os.path.join(args.output, "kev_gap"),
-        )
+        _run_kev_gap(args)
+
+
+def _run_kev_gap(args):
+    print("\n" + "="*65)
+    print("  CISA KEV DETECTION GAP ANALYSIS — RESEARCH MODE")
+    print("="*65)
+    print(f"  Analysing {args.max_kev or 'ALL'} KEV entries against Suricata rules.")
+    print("  This measures the fraction of actively-exploited CVEs with no")
+    print("  corresponding rule in the loaded ruleset.\n")
+    run_gap_analysis(
+        rules_file=args.rules_file,
+        offline=args.offline,
+        max_entries=args.max_kev,
+        max_nvd_lookups=args.max_nvd,
+        output_dir=os.path.join(args.output, "kev_gap"),
+    )
 
 
 def _print_summary(r):
@@ -193,7 +202,11 @@ def _print_summary(r):
     print(f"  Exploit DB   : {'✔ PUBLIC EXPLOIT EXISTS' if exp.get('exploit_db') else '✘ Not in Exploit-DB'}")
     print(f"  Metasploit   : {'✔ MODULE EXISTS' if exp.get('metasploit') else '✘ No module found'}")
     print(f"  PoC GitHub   : {'✔ PoC FOUND' if exp.get('poc_github') else '✘ None found'}")
-    print(f"  CISA KEV     : {'⚠ IN CISA KEV LIST' if exp.get('cisa_kev') else '✘ Not in KEV'}")
+    kev = exp.get("cisa_kev")
+    kev_text = ("⚠ IN CISA KEV LIST" if kev
+                else "? Unknown (KEV download failed)" if kev is None
+                else "✘ Not in KEV")
+    print(f"  CISA KEV     : {kev_text}")
     risk = exp.get("risk_rating", "UNKNOWN")
     color = {"CRITICAL": "\033[91m", "HIGH": "\033[93m",
              "MEDIUM": "\033[33m",   "LOW": "\033[92m"}.get(risk, "")

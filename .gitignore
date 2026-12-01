@@ -13,6 +13,8 @@ results/
 cve_cache/
 gap_analysis_cache/
 *.rules
+!tests/kev_fixture/fixture.rules
+tests/fixture_output/
 data/raw/*.csv
 
 # OS / editor

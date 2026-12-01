@@ -40,7 +40,7 @@ python3 vuln_validator.py --cve CVE-2021-44228 --test-detection --report
 
 ```bash
 # Measure the gap across the whole KEV catalogue against a Suricata ruleset
-python3 vuln_validator.py --kev-gap --rules-file /path/to/emerging-all.rules
+python3 vuln_validator.py --kev-gap --rules-file /var/lib/suricata/rules/suricata.rules
 
 # Bounded demo run (first 100 KEV entries, cap NVD calls)
 python3 vuln_validator.py --kev-gap --max-kev 100 --max-nvd 100
@@ -51,26 +51,44 @@ What `kev_gap_analysis.py` does:
 1. Downloads the full CISA KEV catalogue.
 2. Loads a Suricata ruleset (passed via `--rules-file`, found in `/etc/suricata`, or
    fetched — see below) and indexes it by **CVE reference** and by **product keyword**.
+   CVE references are recognised in all three forms used by Emerging Threats rules:
+   `CVE-2021-44228` in the message, `reference:cve,2021-44228`, and
+   `cve CVE_2021_44228` in the metadata.
 3. For each KEV entry, enriches with NVD (CVSS, CPE) and classifies detection as:
-   - **DIRECT** — a rule explicitly references the CVE ID
-   - **PRODUCT** — a rule targets the affected vendor/product (from KEV + CPE keywords)
+   - **DIRECT** — a rule cites the CVE ID (exact)
+   - **PRODUCT** — a rule's `affected_product` matches the KEV product (loose;
+     vendor alone never counts)
    - **NONE** — no matching rule found
-4. Reports: overall detection rate, the **undetected fraction**, coverage broken down
-   by severity and by vendor, the top undetected CVEs by CVSS, and how long each
-   undetected CVE has been sitting on the KEV list.
+4. Reports two rates: the **exact detection rate** (DIRECT only, the headline figure)
+   and an **upper bound** that also counts PRODUCT matches. Also: coverage by severity,
+   the top undetected CVEs by CVSS, and how long each undetected CVE has been on the
+   KEV list with no matching rule.
 
 Output: a console report plus `results/kev_gap/kev_gap_analysis.json`.
+
+### Checking the matcher (offline)
+
+```bash
+bash tests/run_kev_fixture.sh
+```
+
+A known-answer test: 5 KEV entries against 4 rules written in Emerging Threats syntax,
+covering each CVE citation form, a product-only match, a vendor-only near-miss and a
+commented-out rule. The correct result is **exact 40.0%, upper bound 60.0%**. The script
+restores the KEV cache afterwards, so the fixture never leaks into a real run.
 
 ### Getting a ruleset
 
 ```bash
-# Option A — install Suricata and pull ET open rules
+# Option A (recommended) — suricata-update downloads ET Open into one file
 sudo apt install suricata && sudo suricata-update
+python3 vuln_validator.py --kev-gap --rules-file /var/lib/suricata/rules/suricata.rules
 
-# Option B — download the ET open ruleset directly
-mkdir -p gap_analysis_cache
-curl -sL https://rules.emergingthreats.net/open/suricata-6.0/emerging-all.rules.tar.gz \
-  | tar -xz -C gap_analysis_cache
+# Option B — download the ET Open archive and merge its rule files into one
+curl -sL https://rules.emergingthreats.net/open/suricata-6.0/emerging.rules.tar.gz \
+  | tar -xz -C /tmp
+cat /tmp/rules/*.rules > et_open.rules
+python3 vuln_validator.py --kev-gap --rules-file et_open.rules
 
 # Option C — point at any .rules file you already have
 python3 vuln_validator.py --kev-gap --rules-file ./my.rules
@@ -106,6 +124,7 @@ No API key is required for NVD, but unauthenticated calls are rate-limited
 ```
 vuln-validator/
 ├── vuln_validator.py          # CLI — per-CVE validation + --kev-gap mode
+├── tests/                     # offline known-answer test for the KEV matcher
 └── modules/
     ├── cve_lookup.py          # NVD API v2 + CVSS/CWE/CPE parsing + cache
     ├── banner_parser.py       # service banner → product/version → candidate CVEs
@@ -117,8 +136,13 @@ vuln-validator/
 ```
 
 ### Known limitations
-- Product-keyword matching is a heuristic; it can over- or under-count PRODUCT
-  matches versus a hand-audited ground truth. DIRECT (CVE-ID) matches are exact.
+- Product-keyword matching is a heuristic and can over- or under-count against a
+  hand-audited ground truth, which is why it only feeds the upper bound. DIRECT
+  (CVE-ID) matches are exact.
+- A rule that cites a CVE is counted as covering it; whether the rule actually fires
+  on real exploit traffic is a separate question this module does not test.
+- No detection-gap figure has been measured yet. Report the ruleset, its date and
+  the run date alongside any number this produces.
 - The gap figure depends on which ruleset you load; report the ruleset + date
   alongside any number.
 - NVD/KEV/exploit feeds change daily — results are a snapshot, and the JSON records

@@ -82,6 +82,8 @@ def generate_report(results, session_dir):
 
     # ── Exploitability Section ────────────────────────────────────────────────
     def check(val):
+        if val is None:
+            return '<span style="color:#d29922">? Unknown (lookup failed)</span>'
         return '<span style="color:#f85149;font-weight:700">✔ YES</span>' if val else '<span style="color:#3fb950">✘ No</span>'
 
     kev_detail = exploit.get("cisa_kev_detail", {})

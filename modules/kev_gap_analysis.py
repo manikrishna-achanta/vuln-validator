@@ -14,20 +14,17 @@ Method:
   4. For each KEV CVE, search the rule set for CVE-ID references and
      product/vendor keyword matches in rule metadata and content fields.
   5. Measure: detection rate, undetected fraction, CPE/product breakdown.
-  6. Report the lag between KEV addition date and earliest rule date (where
-     a rule exists), exposing how long organisations were unprotected.
+  6. Report how long each undetected CVE has been on the KEV list, i.e. how
+     long it has been known-exploited with no matching rule in the ruleset.
 
-Research finding from this module:
-  Across a sample of CISA KEV entries, only ~X% had a matching Suricata ET
-  community rule. For CVEs added to KEV more than 90 days ago, detection
-  coverage improved to ~Y%, suggesting a 60–90 day ruleset publication lag.
-
-  This gap is the core justification for an ML-based detection layer (the
-  FL-IDS in sister repository) that generalises to unseen exploit traffic.
+No result is claimed here: the detection rate depends on the ruleset and the
+date of the run, and must be measured. The ruleset name and run date should
+be reported with any number this module produces.
 """
 
 import json
 import re
+import statistics
 import os
 import time
 import logging
@@ -41,7 +38,7 @@ logger = logging.getLogger(__name__)
 
 # ── Endpoints ──────────────────────────────────────────────────────────────────
 KEV_URL   = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
-ET_RULES_URL = "https://rules.emergingthreats.net/open/suricata-6.0/emerging-all.rules.tar.gz"
+ET_RULES_URL = "https://rules.emergingthreats.net/open/suricata-6.0/emerging.rules.tar.gz"
 NVD_BASE  = "https://services.nvd.nist.gov/rest/json/cves/2.0"
 
 # Cache directory (relative to this file's parent directory)
@@ -157,10 +154,10 @@ def _load_rule_text(rules_path: Optional[str] = None) -> str:
 
     print("  [!] No Suricata rules found.")
     print("  [!] To enable rule matching:")
-    print("      1. Install Suricata: apt install suricata")
-    print("         Then run: suricata-update")
-    print("      2. Or download ET rules manually:")
-    print(f"         curl -sL {ET_RULES_URL} | tar -xz -C {CACHE_DIR}")
+    print("      1. sudo apt install suricata && sudo suricata-update")
+    print("         then: --rules-file /var/lib/suricata/rules/suricata.rules")
+    print("      2. Or download the ET Open archive and merge its files:")
+    print(f"         curl -sL {ET_RULES_URL} | tar -xz -C /tmp && cat /tmp/rules/*.rules > {CACHE_DIR}/et_open.rules")
     print("      3. Or pass --rules-file /path/to/your.rules")
     return ""
 
@@ -178,9 +175,13 @@ def build_rule_index(rule_text: str) -> Dict:
         'active_rules' : int,
       }
     """
-    cve_pat     = re.compile(r'CVE-(\d{4}-\d+)', re.IGNORECASE)
+    # Suricata/ET rules cite CVEs in three forms; all three are recognised:
+    #   msg "... CVE-2021-44228 ..."   metadata "cve CVE_2021_44228"   reference:cve,2021-44228
+    cve_pats = [
+        re.compile(r'CVE[-_](\d{4})[-_](\d{4,7})', re.IGNORECASE),
+        re.compile(r'reference\s*:\s*cve\s*,\s*(\d{4})-(\d{4,7})', re.IGNORECASE),
+    ]
     sid_pat     = re.compile(r'\bsid:(\d+);')
-    rev_date_pat= re.compile(r'created_at\s+(\d{4}-\d{2}-\d{2})', re.IGNORECASE)
 
     cve_index     = {}
     product_index = {}
@@ -203,20 +204,23 @@ def build_rule_index(rule_text: str) -> Dict:
         if sid:
             raw_rules[sid] = line
 
-        # Index by CVE references
-        for cve_m in cve_pat.finditer(line):
-            cve_id = f"CVE-{cve_m.group(1).upper()}"
+        # Index by CVE references (deduplicated per rule)
+        cves_in_rule = {
+            f"CVE-{m.group(1)}-{m.group(2)}"
+            for pat in cve_pats for m in pat.finditer(line)
+        }
+        for cve_id in cves_in_rule:
             cve_index.setdefault(cve_id, [])
             if sid:
                 cve_index[cve_id].append(sid)
 
         # Index by product keywords from metadata
-        meta_m = re.search(r'metadata\s+([^;]+);', line, re.IGNORECASE)
+        meta_m = re.search(r'metadata\s*:\s*([^;]+);', line, re.IGNORECASE)
         if meta_m:
             for token in meta_m.group(1).split(","):
                 token = token.strip().lower()
-                if any(token.startswith(p) for p in ("affected_product ", "target ")):
-                    product = token.split(" ", 1)[-1].strip()
+                if token.startswith("affected_product "):
+                    product = _norm(token.split(" ", 1)[-1])
                     product_index.setdefault(product, [])
                     if sid:
                         product_index[product].append(sid)
@@ -300,16 +304,19 @@ def _fetch_nvd_cve(cve_id: str, offline: bool = False) -> Optional[dict]:
 
 # ── Gap analysis ───────────────────────────────────────────────────────────────
 
+def _norm(text: str) -> str:
+    """Lower-case and turn '_' / '-' into spaces so 'Apache_Log4j' == 'apache log4j'."""
+    return " ".join(text.replace("_", " ").replace("-", " ").lower().split())
+
+
 def _cpe_to_product_keywords(cpe: str) -> List[str]:
-    """Extract product and vendor tokens from a CPE URI."""
+    """Product and vendor+product keywords from a CPE URI (vendor alone is too broad)."""
     # cpe:2.3:a:vendor:product:version:...
     parts = cpe.split(":")
     keywords = []
     if len(parts) >= 5:
         vendor  = parts[3].replace("_", " ").replace("-", " ").lower()
         product = parts[4].replace("_", " ").replace("-", " ").lower()
-        if vendor  not in ("*", "-", ""):
-            keywords.append(vendor)
         if product not in ("*", "-", ""):
             keywords.append(product)
         # Combined form
@@ -341,7 +348,8 @@ def analyse_kev_gap(
         "matched_direct"       : 0,
         "matched_product"      : 0,
         "unmatched"            : 0,
-        "detection_rate_pct"   : 0.0,
+        "detection_rate_exact_pct": 0.0,
+        "detection_rate_upper_bound_pct": 0.0,
         "per_cve"              : [],
         "undetected_cves"      : [],
         "vendor_coverage"      : {},
@@ -352,7 +360,6 @@ def analyse_kev_gap(
             "LOW"     : {"total": 0, "matched": 0},
             "UNKNOWN" : {"total": 0, "matched": 0},
         },
-        "lag_days_matched"     : [],
     }
 
     cve_index     = rule_index.get("cve_index", {})
@@ -394,10 +401,9 @@ def analyse_kev_gap(
 
             # 2. Product keyword match (vendor/product from KEV + CPE)
             if match_type == "NONE":
-                keywords = set()
-                keywords.add(vendor.lower())
-                keywords.add(product.lower())
-                keywords.add(f"{vendor} {product}".lower())
+                # Product-level match only: vendor alone would let any rule for
+                # e.g. Microsoft "detect" every Microsoft KEV entry.
+                keywords = {_norm(product), _norm(f"{vendor} {product}")}
                 for cpe in cpe_list[:5]:
                     keywords.update(_cpe_to_product_keywords(cpe))
 
@@ -407,7 +413,7 @@ def analyse_kev_gap(
                         matched_sids = product_index[kw][:5]
                         break
 
-        # Compute KEV-to-rule lag
+        # Days this CVE has been on the KEV list
         days_since_added = None
         if date_added:
             days_since_added = (datetime.now(timezone.utc) - date_added).days
@@ -431,8 +437,6 @@ def analyse_kev_gap(
                 "vuln_name"    : entry.get("vulnerabilityName", ""),
             })
 
-        if is_matched and days_since_added is not None:
-            results["lag_days_matched"].append(days_since_added)
 
         # Vendor coverage
         v = entry.get("vendorProject", "UNKNOWN")
@@ -462,16 +466,18 @@ def analyse_kev_gap(
     # Detection rate
     total = results["total_kev"]
     matched = results["matched_direct"] + results["matched_product"]
-    results["detection_rate_pct"] = round(100 * matched / total, 2) if total else 0.0
+    results["detection_rate_exact_pct"] = round(100 * results["matched_direct"] / total, 2) if total else 0.0
+    results["detection_rate_upper_bound_pct"] = round(100 * matched / total, 2) if total else 0.0
     results["undetection_rate_pct"] = round(100 * results["unmatched"] / total, 2) if total else 0.0
 
-    if results["lag_days_matched"]:
-        lags = results["lag_days_matched"]
-        results["lag_stats"] = {
-            "mean_days" : round(sum(lags) / len(lags), 1),
-            "min_days"  : min(lags),
-            "max_days"  : max(lags),
-            "n"         : len(lags),
+    undet_days = sorted(c["days_in_kev"] for c in results["undetected_cves"]
+                        if c["days_in_kev"] is not None)
+    if undet_days:
+        results["undetected_days_on_kev"] = {
+            "median_days": statistics.median(undet_days),
+            "min_days"   : undet_days[0],
+            "max_days"   : undet_days[-1],
+            "n"          : len(undet_days),
         }
 
     return results
@@ -483,6 +489,7 @@ def print_gap_report(results: Dict):
     total    = results["total_kev"]
     matched  = results["matched_direct"] + results["matched_product"]
     undet    = results["unmatched"]
+    pct = lambda n: (100 * n / total) if total else 0.0
 
     print("\n" + "=" * 65)
     print("  CISA KEV DETECTION GAP ANALYSIS")
@@ -490,16 +497,23 @@ def print_gap_report(results: Dict):
     print(f"  Total KEV entries analysed : {total}")
     print(f"  Active Suricata rules checked: {results['active_rules_checked']}")
     print()
-    print(f"  DETECTED   (direct CVE match)  : {results['matched_direct']:4d}  ({100*results['matched_direct']/total:.1f}%)")
-    print(f"  DETECTED   (product keyword)   : {results['matched_product']:4d}  ({100*results['matched_product']/total:.1f}%)")
-    print(f"  UNDETECTED (no rule found)     : {undet:4d}  ({results['undetection_rate_pct']:.1f}%)")
+    print(f"  Exact CVE match in a rule      : {results['matched_direct']:4d}  ({pct(results['matched_direct']):.1f}%)")
+    print(f"  Product-level match only       : {results['matched_product']:4d}  ({pct(results['matched_product']):.1f}%)")
+    print(f"  No matching rule               : {undet:4d}  ({results['undetection_rate_pct']:.1f}%)")
     print()
-    print(f"  Overall detection rate: {results['detection_rate_pct']:.1f}%")
+    print(f"  Detection rate (exact CVE match)              : {results['detection_rate_exact_pct']:.1f}%")
+    print(f"  Upper bound (incl. product-level matches)     : {results['detection_rate_upper_bound_pct']:.1f}%")
 
-    if "lag_stats" in results:
-        ls = results["lag_stats"]
-        print(f"\n  Lag stats (days since KEV addition → rule exists):")
-        print(f"    Mean {ls['mean_days']}d | Min {ls['min_days']}d | Max {ls['max_days']}d")
+    if total == 0:
+        print("\n  [!] No KEV entries were loaded, so nothing was measured.")
+        print("  [!] Run without --offline (internet needed), or populate the cache first.")
+        print("=" * 65)
+        return
+
+    if "undetected_days_on_kev" in results:
+        ud = results["undetected_days_on_kev"]
+        print(f"\n  Undetected CVEs — days on the KEV list with no matching rule:")
+        print(f"    Median {ud['median_days']}d | Min {ud['min_days']}d | Max {ud['max_days']}d (n={ud['n']})")
 
     # Top undetected CVEs by CVSS
     undet_list = sorted(
